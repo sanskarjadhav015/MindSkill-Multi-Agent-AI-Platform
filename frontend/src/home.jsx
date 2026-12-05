@@ -6,34 +6,46 @@ import { useDispatch, useSelector } from "react-redux";
 import { setUserdata } from "./redux/userSlice";
 import SideBar from "./components/SideBar.jsx";
 import ChatArea from "./components/ChatArea.jsx";
-import Artifact from "./components/Artifact.jsx";
 import { motion, AnimatePresence } from "motion/react";
 import { Sparkles, CheckCircle2, ShieldCheck, Zap } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { LogoIcon } from "./components/Logo";
 
+const Artifact = lazy(() => import("./components/Artifact.jsx"));
+
 function Home() {
-  const { userData } = useSelector((s) => s.user);
+  const { userData, authLoading } = useSelector((s) => s.user);
   const dispatch = useDispatch();
   const [loggingIn, setLoggingIn] = useState(false);
+  const [authError, setAuthError] = useState("");
 
   const handleGoogleLogin = async (token) => {
     try {
       const { data } = await api.post("/api/auth/login", { token });
       dispatch(setUserdata(data));
+      setAuthError("");
     } catch (e) {
-      console.error(e);
+      console.error("Backend login verification failed:", e);
+      setAuthError(e.response?.data?.message || "Login failed. Please verify server connectivity.");
     }
   };
 
   const googleLogin = async () => {
     try {
       setLoggingIn(true);
+      setAuthError("");
       const data = await signInWithPopup(auth, googleProvider);
       const token = await data.user.getIdToken();
       await handleGoogleLogin(token);
     } catch (e) {
-      console.error(e);
+      console.error("Firebase sign-in error:", e);
+      if (e.code === "auth/popup-closed-by-user") {
+        setAuthError("Sign-in window was closed before completing.");
+      } else if (e.code === "auth/unauthorized-domain") {
+        setAuthError("Domain is not authorized in Firebase Authentication Console.");
+      } else {
+        setAuthError(e.message || "Failed to sign in with Google.");
+      }
     } finally {
       setLoggingIn(false);
     }
@@ -43,11 +55,16 @@ function Home() {
     <div className="h-screen w-screen flex overflow-hidden bg-[#fafafa] text-[#0a0a0a]">
       <SideBar />
       <ChatArea />
-      <Artifact />
+      <Suspense fallback={null}>
+        <Artifact />
+      </Suspense>
 
       <AnimatePresence>
-        {!userData && (
+        {!userData && !authLoading && (
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Sign in to MindSkill AI"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -109,6 +126,13 @@ function Home() {
                   );
                 })}
               </div>
+
+              {/* Error Message if any */}
+              {authError && (
+                <div className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs text-center">
+                  {authError}
+                </div>
+              )}
 
               {/* Google Button */}
               <motion.button

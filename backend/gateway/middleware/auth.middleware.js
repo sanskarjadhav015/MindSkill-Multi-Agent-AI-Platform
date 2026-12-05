@@ -15,21 +15,33 @@ const protect = async (req, res, next) => {
     try {
         // 1. Extract session UUID from incoming HTTP-only cookies
         const sessionId = req.cookies?.session;
-        if (!sessionId) {
-            return res.status(400).json({ message: "Unauthorized" });
+        if (!sessionId || typeof sessionId !== "string" || sessionId.trim().length === 0 || sessionId.length > 128) {
+            return res.status(401).json({ message: "Unauthorized: No session cookie provided" });
         }
         
         // 2. Query Redis for active session payload
-        const session = await redis.get(`session-${sessionId}`);
+        const session = await redis.get(`session-${sessionId.trim()}`);
         if (!session) {
-            return res.status(400).json({ message: "session expired" });
+            return res.status(401).json({ message: "Unauthorized: Session expired or invalid" });
         }
 
-        // 3. Attach user data to the request object
-        req.user = JSON.parse(session);
+        // 3. Parse and validate session payload
+        let parsedUser;
+        try {
+            parsedUser = JSON.parse(session);
+        } catch {
+            return res.status(401).json({ message: "Unauthorized: Invalid session data" });
+        }
+
+        if (!parsedUser || typeof parsedUser !== "object" || !parsedUser.userId) {
+            return res.status(401).json({ message: "Unauthorized: Invalid session data" });
+        }
+
+        req.user = parsedUser;
         next();
     } catch (error) {
-        return res.status(500).json({ message: `protect error ${error}` });
+        console.error("[Gateway Auth Error]:", error.message || error);
+        return res.status(500).json({ message: "Authentication service unavailable" });
     }
 };
 

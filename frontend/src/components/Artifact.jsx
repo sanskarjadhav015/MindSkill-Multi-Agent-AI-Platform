@@ -1,106 +1,217 @@
-import React, { useState, useEffect } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Check, Code2, Code2Icon, Copy, Download, Eye, FileCode2, Maximize2,
-  Minimize2, PanelRightClose, RotateCw
+  AlertTriangle, Check, ChevronDown, Code2, Code2Icon, Copy, Download,
+  Eye, FileCode2, Info, Loader2, Maximize2, Minimize2, PanelRightClose, RotateCw, Terminal, Trash2
 } from "lucide-react";
 import { easeInOut, motion } from "motion/react";
 import { useSelector } from "react-redux";
 import Editor from "@monaco-editor/react";
+import {
+  ARTIFACT_PREVIEW_MODES,
+  appendPreviewError,
+  buildPreviewDoc,
+  buildReactPreviewDoc,
+  classifyPreviewArtifact,
+  computePreviewSessionId,
+  formatCompileDiagnosticsAsErrors,
+  parsePreviewErrorEvent,
+} from "../utils/previewBuilder";
+import { defaultReactPreviewBundler } from "../utils/reactPreviewBundler";
 
 /**
  * ============================================================================
  * PRODUCTION-GRADE ARTIFACT & LIVE SANDBOX COMPONENT (`Artifact.jsx`)
  * ============================================================================
  * Features:
- * - Real-time HTML/CSS/JS sandbox with automated CDN injection (Tailwind, FontAwesome).
+ * - Real-time classic HTML/CSS/JS sandbox assembled safely via `previewBuilder.js`.
+ * - Off-main-thread React/JSX/TSX/ESM compilation via `reactPreviewBundler.js`
+ *   with pinned import maps and React ErrorBoundary isolation.
+ * - Explicit non-executable notices for server-side / Next.js / non-browser apps.
+ * - Isolated iframe error/console reporting via validated `postMessage`.
  * - Monaco Editor with vs-light theme and multi-file tab switching.
  * - Live sandbox reload button, fullscreen preview mode, and file download.
  * - Master color palette with Canvas Light #FAFAFA, Surface White, and AI Purple #7C3AED.
  * ============================================================================
  */
-function Artifact() {
+function Artifact({ bundler = defaultReactPreviewBundler } = {}) {
   const [collapsed, setCollapsed] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const { artifacts } = useSelector((s) => s.message);
-  const [tab, setTab] = useState("code");
-  const [activeFile, setActiveFile] = useState(0);
   const [copied, setCopied] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const iframeRef = useRef(null);
+  const [errorState, setErrorState] = useState({ sessionId: "", items: [] });
+  const [consoleState, setConsoleState] = useState({ sessionId: "", openOverride: null });
+  const [reactBuildState, setReactBuildState] = useState({
+    sessionId: "",
+    result: null,
+    errorMessage: "",
+  });
 
   const artifact = artifacts?.[0];
-  const files = artifact?.files || [];
+  const files = useMemo(() => artifact?.files || [], [artifact?.files]);
   const hasFiles = files.length > 0;
 
-  const htmlFile = files.find((f) => f.name?.toLowerCase().endsWith(".html") || f.name === "index.html");
-  const cssFile = files.find((f) => f.name?.toLowerCase().endsWith(".css") || f.name === "style.css");
-  const jsFile = files.find((f) => f.name?.toLowerCase().endsWith(".js") || f.name === "script.js");
-  const isWebProject = Boolean(htmlFile);
+  const classification = useMemo(() => classifyPreviewArtifact(files), [files]);
+  const isClassicProject = classification.mode === ARTIFACT_PREVIEW_MODES.CLASSIC_WEB;
+  const isReactProject = classification.mode === ARTIFACT_PREVIEW_MODES.CLIENT_REACT;
+  const isUnsupportedPreview = classification.mode === ARTIFACT_PREVIEW_MODES.UNSUPPORTED;
+  const isPreviewCapable = isClassicProject || isReactProject;
 
-  // Auto-switch to preview tab when a web project arrives
+  const artifactKey = String(
+    artifact?.id ?? `${artifact?.title || ""}:${files.length}:${files[0]?.name || ""}`
+  );
+  const tabScopeKey = `${artifactKey}:${isPreviewCapable ? "preview" : "code"}`;
+  const [tabState, setTabState] = useState({ scopeKey: "", tab: "code" });
+  const tab = tabState.scopeKey === tabScopeKey ? tabState.tab : isPreviewCapable ? "preview" : "code";
+  const setTab = (nextTab) => setTabState({ scopeKey: tabScopeKey, tab: nextTab });
+
+  const [fileSelection, setFileSelection] = useState({ artifactKey: "", index: 0 });
+  const activeFile = fileSelection.artifactKey === artifactKey ? fileSelection.index : 0;
+  const setActiveFile = (index) => setFileSelection({ artifactKey, index });
+
+  const previewSessionId = useMemo(
+    () => (isPreviewCapable ? computePreviewSessionId(artifact, files, refreshKey) : ""),
+    [isPreviewCapable, artifact, files, refreshKey]
+  );
+
+  // Compile client-side React/JSX/TSX artifacts asynchronously off the main thread
   useEffect(() => {
-    if (isWebProject) {
-      setTab("preview");
-    } else {
-      setTab("code");
+    if (!isReactProject || !previewSessionId) return undefined;
+
+    let cancelled = false;
+    const targetArtifact = {
+      id: artifact?.id,
+      type: artifact?.type,
+      title: artifact?.title,
+      files,
+    };
+
+    bundler
+      .bundleReactArtifact(targetArtifact, { buildId: previewSessionId })
+      .then((result) => {
+        if (cancelled) return;
+        if (!result || result.stale || result.canceled) return;
+        setReactBuildState({
+          sessionId: previewSessionId,
+          result,
+          errorMessage: "",
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setReactBuildState({
+          sessionId: previewSessionId,
+          result: {
+            success: false,
+            buildId: previewSessionId,
+            bundledJs: "",
+            bundledCss: "",
+            usedDependencies: [],
+            importMap: { imports: {} },
+            entryFile: null,
+            diagnostics: [
+              {
+                severity: "error",
+                message: err?.message || "React preview compilation failed unexpectedly.",
+                file: null,
+                line: null,
+                column: null,
+              },
+            ],
+          },
+          errorMessage: err?.message || "React preview compilation failed unexpectedly.",
+        });
+      });
+
+    return () => {
+      cancelled = true;
+      bundler.cancelBuild(previewSessionId);
+    };
+  }, [isReactProject, previewSessionId, artifact?.id, artifact?.type, artifact?.title, files, bundler]);
+
+  // Terminate worker cleanly if the Artifact panel unmounts
+  useEffect(() => () => bundler.dispose(), [bundler]);
+
+  const activeReactResult =
+    isReactProject && reactBuildState.sessionId === previewSessionId
+      ? reactBuildState.result
+      : null;
+  const isCompilingReact = isReactProject && activeReactResult === null;
+  const hasCompileFailure = Boolean(isReactProject && activeReactResult && !activeReactResult.success);
+
+  const previewDoc = useMemo(() => {
+    if (isClassicProject) {
+      return buildPreviewDoc(files, { sessionId: previewSessionId });
     }
-    setActiveFile(0);
-  }, [artifact?.id, isWebProject]);
+    if (isReactProject && activeReactResult?.success) {
+      return buildReactPreviewDoc({
+        compiled: activeReactResult,
+        files,
+        sessionId: previewSessionId,
+      });
+    }
+    return "";
+  }, [isClassicProject, isReactProject, activeReactResult, files, previewSessionId]);
+
+  const compileDiagnostics = useMemo(() => {
+    if (!hasCompileFailure) return [];
+    const diags = formatCompileDiagnosticsAsErrors(activeReactResult?.diagnostics || []);
+    if (diags.length > 0) return diags;
+    return [
+      {
+        id: `compile:${reactBuildState.errorMessage || "Compilation failed"}:::`,
+        kind: "compile",
+        message: reactBuildState.errorMessage || "React preview compilation failed.",
+        source: activeReactResult?.entryFile || "",
+        line: null,
+        column: null,
+        count: 1,
+        timestamp: 0,
+      },
+    ];
+  }, [hasCompileFailure, activeReactResult, reactBuildState.errorMessage]);
+
+  const runtimeErrors = useMemo(
+    () => (errorState.sessionId === previewSessionId ? errorState.items : []),
+    [errorState, previewSessionId]
+  );
+  const visibleErrors = useMemo(
+    () => [...compileDiagnostics, ...runtimeErrors],
+    [compileDiagnostics, runtimeErrors]
+  );
+  const isConsoleOpen =
+    consoleState.sessionId === previewSessionId && consoleState.openOverride !== null
+      ? consoleState.openOverride
+      : visibleErrors.length > 0;
+
+  // Listen strictly to validated postMessage errors from the active preview iframe
+  useEffect(() => {
+    if (!isPreviewCapable || !previewSessionId) return undefined;
+
+    const handleSandboxMessage = (event) => {
+      const parsed = parsePreviewErrorEvent(event, {
+        expectedWindow: iframeRef.current?.contentWindow || null,
+        expectedSessionId: previewSessionId,
+      });
+      if (!parsed) return;
+
+      setErrorState((prev) => {
+        const currentItems = prev.sessionId === previewSessionId ? prev.items : [];
+        return {
+          sessionId: previewSessionId,
+          items: appendPreviewError(currentItems, parsed),
+        };
+      });
+    };
+
+    window.addEventListener("message", handleSandboxMessage);
+    return () => window.removeEventListener("message", handleSandboxMessage);
+  }, [isPreviewCapable, previewSessionId]);
 
   if (!artifacts || artifacts.length === 0 || !hasFiles) return null;
 
   const currentFile = files[activeFile] || files[0];
-
-  /**
-   * Constructs an isolated, rich HTML document with embedded Tailwind CDN & FontAwesome
-   */
-  const buildPreviewDoc = () => {
-    let rawHtml = htmlFile?.content || "<div style='padding:20px; font-family:sans-serif;'>No HTML file found.</div>";
-    const rawCss = cssFile?.content || "";
-    const rawJs = jsFile?.content || "";
-
-    const cdnInjections = `
-      <script src="https://cdn.tailwindcss.com"></script>
-      <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-      <link rel="preconnect" href="https://fonts.googleapis.com">
-      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-      <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-      <style>
-        body { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
-        ${rawCss}
-      </style>
-    `;
-
-    const jsInjection = `
-      <script>
-        window.onerror = function(msg, url, line) {
-          console.error('Preview Error: ' + msg + ' at ' + line);
-        };
-        try {
-          ${rawJs}
-        } catch (err) {
-          console.error('Execution Error:', err);
-        }
-      </script>
-    `;
-
-    if (/<\/head>/i.test(rawHtml)) {
-      rawHtml = rawHtml.replace(/<\/head>/i, `${cdnInjections}</head>`);
-    } else {
-      rawHtml = `<head>${cdnInjections}</head>${rawHtml}`;
-    }
-
-    if (/<\/body>/i.test(rawHtml)) {
-      rawHtml = rawHtml.replace(/<\/body>/i, `${jsInjection}</body>`);
-    } else {
-      rawHtml = `${rawHtml}${jsInjection}`;
-    }
-
-    if (!/<!doctype/i.test(rawHtml)) {
-      rawHtml = `<!DOCTYPE html><html lang="en">${rawHtml}</html>`;
-    }
-
-    return rawHtml;
-  };
 
   const detectLang = (name = "") => {
     const n = name.toLowerCase();
@@ -225,7 +336,7 @@ function Artifact() {
               </button>
 
               {/* Code vs Preview Segment Toggle */}
-              {isWebProject && (
+              {isPreviewCapable && (
                 <div className="flex items-center p-0.5 rounded-lg ml-1 bg-black/[0.04] border border-black/[0.06]">
                   <button
                     onClick={() => setTab("code")}
@@ -254,6 +365,20 @@ function Artifact() {
             </div>
           </div>
 
+          {/* Explicit non-executable notice for unsupported server / Next.js / non-browser runtimes */}
+          {isUnsupportedPreview && (
+            <div
+              data-testid="unsupported-preview-notice"
+              className="flex items-start gap-2 px-3.5 py-2 shrink-0 bg-amber-50/90 border-b border-amber-200/80 text-amber-950 text-[11px]"
+            >
+              <Info size={13} className="text-amber-600 shrink-0 mt-0.5" />
+              <div className="min-w-0 leading-relaxed">
+                <span className="font-semibold">Preview unavailable in browser sandbox: </span>
+                <span>{classification.reason}</span>
+              </div>
+            </div>
+          )}
+
           {/* File Tabs (in Code Mode) */}
           {tab === "code" && (
             <div className="flex items-center gap-1 px-3 py-2 shrink-0 overflow-x-auto bg-[#fafafa] border-b border-black/10 [scrollbar-width:none]">
@@ -278,34 +403,232 @@ function Artifact() {
           )}
 
           {/* Preview Controls Bar */}
-          {tab === "preview" && isWebProject && (
+          {tab === "preview" && isPreviewCapable && (
             <div className="flex items-center justify-between px-3.5 py-2 shrink-0 bg-purple-500/[0.04] border-b border-purple-500/10">
               <span className="text-[11px] font-semibold flex items-center gap-2 text-purple-700">
-                <span className="w-2 h-2 rounded-full bg-[#10b981] animate-pulse" />
-                Live Interactive Sandbox
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    hasCompileFailure
+                      ? "bg-rose-500"
+                      : isCompilingReact
+                        ? "bg-amber-500 animate-pulse"
+                        : "bg-[#10b981] animate-pulse"
+                  }`}
+                />
+                {hasCompileFailure
+                  ? "Preview Compilation Failed"
+                  : isCompilingReact
+                    ? "Bundling React Sandbox..."
+                    : isReactProject
+                      ? "Live React Sandbox"
+                      : "Live Interactive Sandbox"}
               </span>
-              <button
-                onClick={() => setRefreshKey((k) => k + 1)}
-                className="flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md cursor-pointer border border-purple-500/20 bg-white text-[#7c3aed] hover:bg-purple-50 shadow-sm transition-all"
-                title="Rerun sandbox"
-              >
-                <RotateCw size={10} />
-                <span>Reload</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setConsoleState({
+                      sessionId: previewSessionId,
+                      openOverride: !isConsoleOpen,
+                    })
+                  }
+                  className={`flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md cursor-pointer border transition-all shadow-sm ${
+                    visibleErrors.length > 0
+                      ? "border-rose-500/30 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                      : "border-black/10 bg-white text-zinc-600 hover:bg-zinc-50"
+                  }`}
+                  title="Toggle preview console"
+                >
+                  {visibleErrors.length > 0 ? <AlertTriangle size={10} /> : <Terminal size={10} />}
+                  <span>Console</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                      visibleErrors.length > 0
+                        ? "bg-rose-600 text-white"
+                        : "bg-zinc-100 text-zinc-500"
+                    }`}
+                  >
+                    {visibleErrors.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefreshKey((k) => k + 1)}
+                  className="flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md cursor-pointer border border-purple-500/20 bg-white text-[#7c3aed] hover:bg-purple-50 shadow-sm transition-all"
+                  title="Rebuild and rerun sandbox"
+                >
+                  <RotateCw size={10} />
+                  <span>Reload</span>
+                </button>
+              </div>
             </div>
           )}
 
           {/* Body Content */}
           <div className="flex-1 overflow-hidden bg-white">
-            {tab === "preview" && isWebProject ? (
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="w-full h-full bg-white">
-                <iframe
-                  key={refreshKey}
-                  title="Interactive App Preview"
-                  srcDoc={buildPreviewDoc()}
-                  className="w-full h-full border-none"
-                  sandbox="allow-scripts allow-modals allow-same-origin allow-forms"
-                />
+            {tab === "preview" && isPreviewCapable ? (
+              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="w-full h-full flex flex-col bg-white">
+                <div className="flex-1 min-h-0">
+                  {isCompilingReact ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#fafafa]">
+                      <Loader2 size={24} className="text-[#7c3aed] animate-spin mb-3" />
+                      <p className="text-xs font-semibold text-[#0a0a0a]">
+                        Compiling React modules off the main thread...
+                      </p>
+                      <p className="text-[11px] text-zinc-500 mt-1 max-w-xs">
+                        You can switch to the Code tab anytime while bundling completes.
+                      </p>
+                    </div>
+                  ) : hasCompileFailure ? (
+                    <div className="w-full h-full overflow-y-auto p-5 bg-[#fffbfb]">
+                      <div className="max-w-lg mx-auto rounded-xl border border-rose-200 bg-white p-4 shadow-sm">
+                        <div className="flex items-center gap-2 text-rose-700 font-bold text-xs mb-2">
+                          <AlertTriangle size={15} className="shrink-0" />
+                          <span>React Preview Compilation Error</span>
+                        </div>
+                        <p className="text-[11px] text-zinc-600 mb-3">
+                          Fix the compilation error below or inspect the generated source in the Code tab.
+                        </p>
+                        <div className="space-y-2 mb-4">
+                          {compileDiagnostics.map((diag) => (
+                            <div
+                              key={diag.id}
+                              className="rounded-lg border border-rose-200/80 bg-rose-50/70 px-3 py-2 text-[11px] font-mono text-rose-950 break-words"
+                            >
+                              {(diag.source || diag.line) && (
+                                <div className="text-[10px] font-bold text-rose-700 mb-0.5">
+                                  {diag.source || "module"}
+                                  {diag.line ? `:${diag.line}` : ""}
+                                  {typeof diag.column === "number" ? `:${diag.column}` : ""}
+                                </div>
+                              )}
+                              <div>{diag.message}</div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setTab("code")}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-[#0a0a0a] text-white hover:bg-zinc-800 cursor-pointer border-none transition-colors"
+                          >
+                            <Code2Icon size={12} />
+                            <span>Inspect Code</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRefreshKey((k) => k + 1)}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-white text-zinc-700 border border-black/10 hover:bg-zinc-50 cursor-pointer transition-colors"
+                          >
+                            <RotateCw size={12} />
+                            <span>Retry Build</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <iframe
+                      ref={iframeRef}
+                      key={previewSessionId}
+                      title="Interactive App Preview"
+                      srcDoc={previewDoc}
+                      className="w-full h-full border-none"
+                      sandbox="allow-scripts allow-modals allow-forms"
+                    />
+                  )}
+                </div>
+
+                {isConsoleOpen && (
+                  <div className="shrink-0 border-t border-black/10 bg-[#fafafa] flex flex-col max-h-44">
+                    <div className="flex items-center justify-between px-3 py-1.5 border-b border-black/[0.06] bg-white">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertTriangle
+                          size={12}
+                          className={visibleErrors.length > 0 ? "text-rose-600 shrink-0" : "text-zinc-400 shrink-0"}
+                        />
+                        <span className="text-[11px] font-bold text-[#0a0a0a]">
+                          Preview Console ({visibleErrors.length})
+                        </span>
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 truncate">
+                          {hasCompileFailure ? "Bundler & iframe diagnostics" : "From preview iframe"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {runtimeErrors.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setErrorState({ sessionId: previewSessionId, items: [] });
+                              setConsoleState({ sessionId: previewSessionId, openOverride: true });
+                            }}
+                            className="flex items-center gap-1 text-[10.5px] font-semibold px-2 py-0.5 rounded border border-black/10 bg-white text-zinc-600 hover:text-rose-700 hover:border-rose-300 cursor-pointer transition-colors"
+                            title="Clear runtime preview errors"
+                          >
+                            <Trash2 size={10} />
+                            <span>Clear</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConsoleState({ sessionId: previewSessionId, openOverride: false })
+                          }
+                          className="flex items-center justify-center w-6 h-5 rounded border border-black/10 bg-white text-zinc-500 hover:text-[#0a0a0a] cursor-pointer transition-colors"
+                          title="Collapse console"
+                        >
+                          <ChevronDown size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="overflow-y-auto px-3 py-2 space-y-1.5 text-[11px] font-mono">
+                      {visibleErrors.length === 0 ? (
+                        <p className="text-zinc-500 italic py-1">
+                          No errors reported from the preview iframe.
+                        </p>
+                      ) : (
+                        visibleErrors.map((err) => (
+                          <div
+                            key={err.id}
+                            className={`flex items-start gap-2 rounded-md border px-2.5 py-1.5 ${
+                              err.kind === "compile"
+                                ? "border-amber-200/80 bg-amber-50/70 text-amber-950"
+                                : "border-rose-200/80 bg-rose-50/70 text-rose-950"
+                            }`}
+                          >
+                            <span
+                              className={`uppercase text-[9.5px] font-bold px-1.5 py-0.5 rounded text-white shrink-0 ${
+                                err.kind === "compile" ? "bg-amber-600" : "bg-rose-600"
+                              }`}
+                            >
+                              {err.kind}
+                            </span>
+                            <div className="min-w-0 flex-1 break-words">
+                              <span>{err.message}</span>
+                              {(err.source || err.line) && (
+                                <span
+                                  className={`ml-1.5 text-[10px] ${
+                                    err.kind === "compile" ? "text-amber-800" : "text-rose-700"
+                                  }`}
+                                >
+                                  {err.source ? `[${err.source}` : "["}
+                                  {err.line ? `${err.source ? ":" : "line "}${err.line}` : ""}
+                                  {typeof err.column === "number" ? `:${err.column}` : ""}
+                                  {"]"}
+                                </span>
+                              )}
+                            </div>
+                            {err.count > 1 && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-rose-200 text-rose-900 shrink-0">
+                                ×{err.count}
+                              </span>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
               </motion.div>
             ) : (
               <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="w-full h-full">

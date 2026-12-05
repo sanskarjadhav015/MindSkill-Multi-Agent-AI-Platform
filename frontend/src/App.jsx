@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import Home from "./home";
 import getCurrentUser from "./features/getCurrentUser";
 import { useDispatch } from "react-redux";
-import { setUserdata } from "./redux/userSlice";
+import { setUserdata, setAuthLoading } from "./redux/userSlice";
 
 /**
  * ============================================================================
@@ -16,18 +16,28 @@ function App() {
   const dispatch = useDispatch();
 
   useEffect(() => {
+    const handleUnauthorized = () => {
+      dispatch(setUserdata(null));
+      dispatch(setAuthLoading(false));
+    };
+    window.addEventListener("mindskill:unauthorized", handleUnauthorized);
+
     const getUser = async () => {
       try {
         const data = await getCurrentUser();
         if (data) {
           dispatch(setUserdata(data));
+        } else {
+          dispatch(setAuthLoading(false));
         }
       } catch (error) {
         console.error("Failed to load current user session:", error);
+        dispatch(setAuthLoading(false));
       }
     };
 
     getUser();
+    return () => window.removeEventListener("mindskill:unauthorized", handleUnauthorized);
   }, [dispatch]);
 
   return <Home />;

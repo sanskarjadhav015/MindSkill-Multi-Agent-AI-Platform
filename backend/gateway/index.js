@@ -1,72 +1,42 @@
-import express from "express";
-import dotenv from "dotenv";
-import proxy from "express-http-proxy";
-import cors from "cors";
-import cookieParser from "cookie-parser";
-import morgan from "morgan";
+import "../shared/utils/loadEnv.js";
+import redis from "../shared/redis/redis.js";
+import { validateGatewaySecretConfig } from "../shared/middleware/gatewayAuth.js";
+import { registerHealthEndpoints, registerGracefulShutdown } from "../shared/utils/lifecycle.js";
+import { createGatewayApp, registerGatewayErrorMiddleware, waitForRedisReady } from "./app.js";
 
-import { getCurrentUser } from "./controllers/user.controller.js";
-import protect from "./middleware/auth.middleware.js";
-import { proxyWithHeader } from "./utils/proxyWithHeader.js";
-
-// Load environment variables (.env)
-dotenv.config();
-
+/**
+ * ============================================================================
+ * MINDSKILL API GATEWAY SERVICE — PERIMETER DEFENSE HARDENED
+ * ============================================================================
+ * Initialization order:
+ * 1. `loadEnv.js` loads service-local `.env` + shared `backend/.env` fallback
+ *    before importing `redis.js` or reading security settings.
+ * 2. Bounded readiness check awaits Redis `"ready"` (if enabled) prior to
+ *    creating Redis-backed rate limiters, avoiding boot-time `SCRIPT LOAD`
+ *    errors without blocking indefinitely when Redis is unreachable.
+ * ============================================================================
+ */
 const port = process.env.PORT || 5000;
-const app = express();
 
-/**
- * ============================================================================
- * MINDSKILL API GATEWAY SERVICE
- * ============================================================================
- * Role:
- * - Single public-facing ingress / entry point for the MindSkill microservices.
- * - Handles CORS with frontend credentials support.
- * - Parses HTTP-only cookies for distributed session verification via Redis.
- * - Injects authenticated user context (x-user-id) to downstream services.
- * ============================================================================
- */
+if (process.env.DISABLE_REDIS_RATE_LIMIT !== "true") {
+    const redisReady = await waitForRedisReady(redis);
+    if (!redisReady) {
+        console.warn("[Gateway] Redis was not ready within startup wait window; starting with fail-open rate limiting until Redis connects.");
+    }
+}
 
-// 1. Cross-Origin Resource Sharing (CORS) setup
-app.use(cors({
-    origin: process.env.FRONTEND_URL,
-    credentials: true
-}));
+const { app } = createGatewayApp({ redisClient: redis, includeHealthAndErrorHandlers: false });
 
-// 2. HTTP Request Logger (Dev format)
-app.use(morgan("dev"));
+// Health & readiness endpoints (registered before centralized error middleware)
+registerHealthEndpoints(app, { service: "gateway", checkRedis: true, redis });
+registerGatewayErrorMiddleware(app);
 
-// 3. Cookie parser for extracting session UUIDs
-app.use(cookieParser());
-
-/**
- * ----------------------------------------------------------------------------
- * REVERSE PROXY ROUTING
- * ----------------------------------------------------------------------------
- * - /api/auth    -> Auth Service (public endpoints like Google OAuth login)
- * - /api/chat    -> Chat Service (protected: requires valid Redis session)
- * - /api/agent   -> Agent Service (protected: LangGraph AI execution engine)
- * - /api/billing -> Billing Service (protected: Razorpay order & verification)
- * ----------------------------------------------------------------------------
- */
-
-// Auth routes proxy (allows large payloads up to 50MB for profile assets)
-app.use("/api/auth", proxy(process.env.AUTH_SERVICE, { limit: "50mb" }));
-
-// Protected microservices proxies with automatic x-user-id header injection
-app.use("/api/chat", protect, proxyWithHeader(process.env.CHAT_SERVICE));
-app.use("/api/agent", protect, proxyWithHeader(process.env.AGENT_SERVICE));
-app.use("/api/billing", protect, proxyWithHeader(process.env.BILLING_SERVICE));
-
-// Endpoint to retrieve active authenticated user's session profile
-app.get("/api/me", protect, getCurrentUser);
-
-// Health check endpoint
-app.get("/", (req, res) => {
-    res.json({ message: "hello from Gateway" });
-});
-
-// Start Gateway Server
-app.listen(port, () => {
+const server = app.listen(port, () => {
     console.log(`Gateway started at ${port}`);
+    validateGatewaySecretConfig("gateway");
 });
+
+registerGracefulShutdown({ name: "gateway", server, redis });
+
+export { app, server, createGatewayApp, waitForRedisReady };
+export default app;

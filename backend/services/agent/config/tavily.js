@@ -1,4 +1,5 @@
 import { TavilySearch } from "@langchain/tavily";
+import { instrumentExternalTool } from "../../../shared/utils/aiObservability.js";
 
 /**
  * ============================================================================
@@ -8,8 +9,17 @@ import { TavilySearch } from "@langchain/tavily";
  * and curated web images.
  * ============================================================================
  */
-export const searchTool = new TavilySearch({
-    maxResults: 5,
-    topic: "general",
-    includeImages: true
-});
+export const searchTool = instrumentExternalTool(
+    new TavilySearch({
+        maxResults: 5,
+        topic: "general",
+        includeImages: true
+    }),
+    {
+        defaultAgentName: "search",
+        operation: "external_api.search",
+        defaultStage: "search.tavily",
+        provider: "tavily",
+        model: "tavily-search"
+    }
+);

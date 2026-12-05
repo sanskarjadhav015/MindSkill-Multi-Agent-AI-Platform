@@ -14,6 +14,10 @@ import { Annotation } from "@langchain/langgraph";
  * - artifacts: Multi-file project bundles (for Monaco Editor & live iframe)
  * - userId: Authenticated user ID for credit deduction
  * - file: Uploaded multipart file metadata & temporary disk path
+ * - conversationHistory: Normalized bounded conversation turns shared across nodes
+ * - conversationSummary: Condensed summary of earlier evicted/long context turns
+ * - deliverableContext: Compact metadata list of prior artifacts/deliverables
+ * - contextMetadata: Origin and truncation diagnostics for shared context
  * ============================================================================
  */
 export const agentState = Annotation.Root({
@@ -25,5 +29,26 @@ export const agentState = Annotation.Root({
     images: Annotation(),
     artifacts: Annotation(),
     userId: Annotation(),
-    file: Annotation()
+    file: Annotation(),
+    conversationHistory: Annotation({
+        reducer: (prev, next) => (next !== undefined ? next : prev),
+        default: () => []
+    }),
+    conversationSummary: Annotation({
+        reducer: (prev, next) => (next !== undefined ? next : prev),
+        default: () => ""
+    }),
+    deliverableContext: Annotation({
+        reducer: (prev, next) => (next !== undefined ? next : prev),
+        default: () => []
+    }),
+    contextMetadata: Annotation({
+        reducer: (prev, next) => (next !== undefined ? next : prev),
+        default: () => ({
+            source: "empty",
+            totalMessages: 0,
+            includedMessages: 0,
+            truncated: false
+        })
+    })
 });

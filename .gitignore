@@ -9,8 +9,12 @@ package-lock.json
 *.env
 **/.env
 **/.env.*
-serviceAccountKey.json
-**/serviceAccountKey.json
+!.env.example
+!**/.env.example
+*serviceAccountKey*.json
+**/*serviceAccountKey*.json
+*.bak
+**/*.bak
 *.pem
 *.key
 *.cert
@@ -34,7 +38,6 @@ yarn-error.log*
 test_*.mjs
 test_*.js
 *.test.js
-*.test.mjs
 test-*.pdf
 
 # System & Editor files

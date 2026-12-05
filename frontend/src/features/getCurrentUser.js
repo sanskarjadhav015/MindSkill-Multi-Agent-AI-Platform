@@ -9,7 +9,9 @@ const getCurrentUser = async () => {
         const { data } = await api.get("/api/me");
         return data;
     } catch (error) {
-        console.error("getCurrentUser error:", error);
+        if (error?.response?.status !== 401) {
+            console.error("getCurrentUser error:", error);
+        }
         return null;
     }
 };

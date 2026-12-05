@@ -14,6 +14,6 @@ COPY shared ./shared
 
 WORKDIR /app/services/billing
 
-EXPOSE 8002
+EXPOSE 8004
 
 CMD [ "npm","start" ]

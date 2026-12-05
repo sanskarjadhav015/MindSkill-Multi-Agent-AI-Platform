@@ -33,10 +33,16 @@ const userSchema = new mongoose.Schema({
         type: Number,
         default: 100
     },
-    planExpiresAt: Date
+    planExpiresAt: Date,
+    processedPayments: {
+        type: [String],
+        default: []
+    }
 }, {
     timestamps: true
 });
+
+userSchema.index({ processedPayments: 1 });
 
 const User = mongoose.model("User", userSchema);
 export default User;

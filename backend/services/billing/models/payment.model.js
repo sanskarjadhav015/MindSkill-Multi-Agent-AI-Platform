@@ -11,13 +11,18 @@ import mongoose from "mongoose";
 const paymentSchema = new mongoose.Schema({
     userId: {
         type: String,
-        required: true
+        required: true,
+        index: true
     },
     orderId: {
         type: String,
-        required: true
+        required: true,
+        unique: true,
+        index: true
     },
-    paymentId: String,
+    paymentId: {
+        type: String
+    },
     amount: Number,
     currency: {
         type: String,
@@ -35,6 +40,9 @@ const paymentSchema = new mongoose.Schema({
         default: "created"
     }
 }, { timestamps: true });
+
+// Ensure unique non-null paymentId to prevent duplicate payment capture
+paymentSchema.index({ paymentId: 1 }, { unique: true, sparse: true });
 
 const Payment = mongoose.model("Payment", paymentSchema);
 export default Payment;

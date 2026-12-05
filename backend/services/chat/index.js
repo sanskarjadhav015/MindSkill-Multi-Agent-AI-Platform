@@ -1,10 +1,11 @@
+import "../../shared/utils/loadEnv.js";
 import express from "express";
-import dotenv from "dotenv";
+import mongoose from "mongoose";
 import connectDb from "./config/db.js";
 import router from "./routes/chat.routes.js";
-
-// Load environment variables (.env)
-dotenv.config();
+import { validateGatewaySecretConfig } from "../../shared/middleware/gatewayAuth.js";
+import { registerHealthEndpoints, registerGracefulShutdown } from "../../shared/utils/lifecycle.js";
+import { requestIdMiddleware } from "../../shared/utils/requestId.js";
 
 const port = process.env.PORT || 5002;
 const app = express();
@@ -20,16 +21,24 @@ const app = express();
  * ============================================================================
  */
 
+app.use(requestIdMiddleware("chat"));
 app.use(express.json());
-app.use("/", router);
 
-// Health check endpoint
+// Health check endpoints (unauthenticated, no secrets or internal metadata exposed)
+registerHealthEndpoints(app, { service: "chat", checkMongo: true, mongoose });
+
 app.get("/", (req, res) => {
     res.json({ message: "hello from chat" });
 });
 
+// Protected Chat business routes (enforces gatewayAuth)
+app.use("/", router);
+
 // Start Chat Server & Connect to MongoDB
-app.listen(port, () => {
+const server = app.listen(port, () => {
     console.log(`chat service started at ${port}`);
+    validateGatewaySecretConfig("chat");
     connectDb();
 });
+
+registerGracefulShutdown({ name: "chat", server, mongoose });

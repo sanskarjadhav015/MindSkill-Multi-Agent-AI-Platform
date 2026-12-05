@@ -21,5 +21,7 @@ const conversationSchema = new mongoose.Schema({
     timestamps: true
 });
 
+conversationSchema.index({ userId: 1, updatedAt: -1 });
+
 const conversation = mongoose.model("conversation", conversationSchema);
 export default conversation;

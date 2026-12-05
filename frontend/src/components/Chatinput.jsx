@@ -9,19 +9,29 @@ import {
   Paperclip,
   Presentation,
   Send,
-  Sparkles,
   X,
   ZapIcon,
 } from "lucide-react";
-import React, { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
 import sendMessage from "../features/sendMessage";
 import { useDispatch, useSelector, useStore } from "react-redux";
-import { addMessage, setArtifacts, setIsLoading } from "../redux/messageSlice";
+import {
+  addMessage,
+  applyAgentTurnOutcome,
+  classifyAgentOutcome,
+  hasValidArtifacts,
+  setActiveConversationId,
+  setIsLoading,
+} from "../redux/messageSlice";
 import { createConversation } from "../features/createConversation";
 import { addConversation, setConvTitle, setSelectedConversation } from "../redux/conversationslice";
 import { updateConversation } from "../features/updateConversation";
+import {
+  prepareConversationForMessage,
+  syncCreditsAfterAgentTurn,
+} from "../features/conversationTurnHelpers";
 import getCurrentUser from "../features/getCurrentUser";
-import { setUserdata } from "../redux/userSlice";
+import { setUserdata, updateUserCredits } from "../redux/userSlice";
 import { motion, AnimatePresence } from "motion/react";
 
 function Chatinput() {
@@ -35,6 +45,7 @@ function Chatinput() {
   const fileRef = useRef(null);
   const [listening, setListening] = useState(false);
   const recRef = useRef(null);
+  const inFlightRef = useRef(false);
 
   useEffect(() => () => { if (recRef.current) recRef.current.stop(); }, []);
 
@@ -67,58 +78,79 @@ function Chatinput() {
   };
 
   const handleSend = async () => {
-    if (loading || (!value.trim() && !selectedFile)) return;
+    if (inFlightRef.current || loading || (!value.trim() && !selectedFile)) return;
+    inFlightRef.current = true;
+    const agentAtSend = selectedAgent;
+    const promptText = value.trim();
     let conv = selectedConversation;
 
-    if (!conv) {
-      const c = await createConversation();
-      dispatch(setSelectedConversation(c));
-      dispatch(addConversation(c));
-      conv = c;
-    }
-
-    const targetConvId = conv._id;
-
-    if (conv?.title === "New Chat") {
-      const t = (value.trim() || selectedFile?.name || "Chat").slice(0, 40);
-      await updateConversation({ id: conv._id, title: t });
-      dispatch(setConvTitle({ conversationId: conv._id, title: t }));
-    }
-
-    const fd = new FormData();
-    fd.append("prompt", value.trim());
-    fd.append("conversationId", targetConvId);
-    fd.append("agent", selectedAgent);
-    if (selectedFile) fd.append("file", selectedFile);
-
-    // Prepare user message display
-    const promptText = value.trim();
-    let displayContent = promptText;
-    let localImages = [];
-
-    if (selectedFile) {
-      if (selectedFile.type.startsWith("image/")) {
-        const localImgUrl = URL.createObjectURL(selectedFile);
-        localImages.push(localImgUrl);
-        displayContent = promptText ? `${promptText}\n\n*[Attached Image: ${selectedFile.name}]*` : `*[Attached Image: ${selectedFile.name}]*`;
-      } else {
-        displayContent = promptText ? `${promptText}\n\n📄 **Attached Document:** \`${selectedFile.name}\`` : `📄 **Attached Document:** \`${selectedFile.name}\``;
-      }
-    }
-
-    dispatch(addMessage({
-      role: "user",
-      content: displayContent,
-      images: localImages
-    }));
-
-    setValue("");
-    setSelectedFile(null);
-    if (fileRef.current) fileRef.current.value = "";
-    setLoading(true);
-    dispatch(setIsLoading({ isLoading: true, conversationId: targetConvId }));
-
     try {
+      const convResolution = await prepareConversationForMessage({
+        selectedConversation: conv,
+        promptText,
+        fileName: selectedFile?.name,
+        createConversationFn: createConversation,
+        updateConversationFn: updateConversation,
+      });
+
+      if (convResolution.failedToCreate) {
+        dispatch(
+          addMessage({
+            role: "assistant",
+            content: "⚠️ Could not start a new conversation. Please try again.",
+            artifacts: [],
+            isError: true,
+          })
+        );
+        return;
+      }
+
+      conv = convResolution.conversation;
+      const targetConvId = conv._id;
+
+      if (convResolution.isNew) {
+        dispatch(setActiveConversationId(targetConvId));
+        dispatch(setIsLoading({ isLoading: true, conversationId: targetConvId }));
+        dispatch(setSelectedConversation(conv));
+        dispatch(addConversation(conv));
+      } else if (convResolution.renamedTitle) {
+        dispatch(setConvTitle({ conversationId: targetConvId, title: convResolution.renamedTitle }));
+      }
+
+      const fd = new FormData();
+      fd.append("prompt", promptText);
+      fd.append("conversationId", targetConvId);
+      fd.append("agent", agentAtSend);
+      if (selectedFile) fd.append("file", selectedFile);
+
+      // Prepare user message display
+      let displayContent = promptText;
+      let localImages = [];
+
+      if (selectedFile) {
+        if (selectedFile.type.startsWith("image/")) {
+          const localImgUrl = URL.createObjectURL(selectedFile);
+          localImages.push(localImgUrl);
+          displayContent = promptText ? `${promptText}\n\n*[Attached Image: ${selectedFile.name}]*` : `*[Attached Image: ${selectedFile.name}]*`;
+        } else {
+          displayContent = promptText ? `${promptText}\n\n📄 **Attached Document:** \`${selectedFile.name}\`` : `📄 **Attached Document:** \`${selectedFile.name}\``;
+        }
+      }
+
+      dispatch(addMessage({
+        conversationId: targetConvId,
+        role: "user",
+        content: displayContent,
+        images: localImages,
+        artifacts: [],
+      }));
+
+      setValue("");
+      setSelectedFile(null);
+      if (fileRef.current) fileRef.current.value = "";
+      setLoading(true);
+      dispatch(setIsLoading({ isLoading: true, conversationId: targetConvId }));
+
       const data = await sendMessage(fd);
 
       // Check if user is still on the conversation where message was sent
@@ -126,28 +158,73 @@ function Chatinput() {
       const isStillOnSameConv = !currentSelected || currentSelected?._id === targetConvId;
 
       if (isStillOnSameConv) {
+        const currentHasArtifacts = hasValidArtifacts(store.getState().message.artifacts);
+        const outcome = classifyAgentOutcome({
+          response: data,
+          selectedAgent: agentAtSend,
+          prompt: promptText,
+          hasExistingArtifacts: currentHasArtifacts,
+        });
+
         if (data && data.answer) {
-          if (data.artifacts && data.artifacts.length > 0) {
-            dispatch(setArtifacts(data.artifacts));
-          }
-          dispatch(addMessage({ role: "assistant", content: data.answer, images: data.images }));
-        } else {
-          dispatch(addMessage({
-            role: "assistant",
-            content: "⚠️ Failed to receive response from MindSkill. Please check if your file is valid and try again."
+          dispatch(applyAgentTurnOutcome({
+            conversationId: targetConvId,
+            message: {
+              conversationId: targetConvId,
+              role: "assistant",
+              content: data.answer,
+              images: Array.isArray(data.images) ? data.images : [],
+            },
+            outcome,
+          }));
+        } else if (!data?.canceled) {
+          dispatch(applyAgentTurnOutcome({
+            conversationId: targetConvId,
+            message: {
+              conversationId: targetConvId,
+              role: "assistant",
+              content: `⚠️ ${data?.error || "Failed to receive response from MindSkill. Please check if your file is valid and try again."}`,
+              images: [],
+            },
+            outcome,
           }));
         }
       }
 
-      const up = await getCurrentUser();
-      if (up) dispatch(setUserdata(up));
+      await syncCreditsAfterAgentTurn({
+        response: data,
+        hasUserData: Boolean(store.getState().user.userData),
+        getCurrentUserFn: getCurrentUser,
+        onUpdateCredits: (credits) => dispatch(updateUserCredits(credits)),
+        onSetUserData: (user) => dispatch(setUserdata(user)),
+      });
     } catch (err) {
       console.error("[ChatInput] Send error:", err);
-      dispatch(addMessage({
-        role: "assistant",
-        content: `⚠️ An error occurred while processing: ${err?.message || "Network Error"}. Please try again.`
-      }));
+      const currentSelected = store.getState().conversation.selectedConversation;
+      const targetConvId = conv?._id || null;
+      const isStillOnSameConv = !targetConvId || !currentSelected || currentSelected?._id === targetConvId;
+
+      if (isStillOnSameConv) {
+        const errorMsg = err?.userMessage || err?.message || "Network Error";
+        const outcome = classifyAgentOutcome({
+          response: { error: errorMsg },
+          selectedAgent: agentAtSend,
+          prompt: promptText,
+          hasExistingArtifacts: hasValidArtifacts(store.getState().message.artifacts),
+        });
+        dispatch(applyAgentTurnOutcome({
+          conversationId: targetConvId,
+          message: {
+            conversationId: targetConvId,
+            role: "assistant",
+            content: `⚠️ An error occurred while processing: ${errorMsg}. Please try again.`,
+            images: [],
+          },
+          outcome,
+        }));
+      }
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
       dispatch(setIsLoading({ isLoading: false, conversationId: null }));
     }

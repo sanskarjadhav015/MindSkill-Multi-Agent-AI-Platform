@@ -1,7 +1,13 @@
-import "dotenv/config";
+import "../../shared/utils/loadEnv.js";
 import express from "express";
+import mongoose from "mongoose";
 import connectDb from "./config/db.js";
 import router from "./routes/agent.route.js";
+import redis from "../../shared/redis/redis.js";
+import { validateGatewaySecretConfig } from "../../shared/middleware/gatewayAuth.js";
+import { registerHealthEndpoints } from "../../shared/utils/lifecycle.js";
+import { registerAgentGracefulShutdown } from "./utils/agentShutdown.js";
+import { requestIdMiddleware } from "../../shared/utils/requestId.js";
 
 const port = process.env.PORT || 5004;
 const app = express();
@@ -18,9 +24,13 @@ const app = express();
  * ============================================================================
  */
 
+app.use(requestIdMiddleware("agent"));
 // Body parsers with 50MB payload limits for file & base64 transfers
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+
+// Health & readiness endpoints
+registerHealthEndpoints(app, { service: "agent", checkMongo: true, checkRedis: true, mongoose, redis });
 
 // Agent routes
 app.use("/", router);
@@ -41,7 +51,10 @@ app.get("/", (req, res) => {
 });
 
 // Start Agent Server & Connect to DB
-app.listen(port, () => {
+const server = app.listen(port, () => {
     console.log(`agent service started at ${port}`);
+    validateGatewaySecretConfig("agent");
     connectDb();
 });
+
+registerAgentGracefulShutdown({ server, mongoose, redis });

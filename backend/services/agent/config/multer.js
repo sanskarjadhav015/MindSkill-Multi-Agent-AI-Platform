@@ -20,20 +20,51 @@ if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
 }
 
+const ALLOWED_PDF_EXTENSIONS = new Set([".pdf"]);
+const ALLOWED_IMAGE_EXTENSIONS = new Set([
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tiff",
+    ".tif",
+]);
+
+export function sanitizeUploadFilename(originalname = "") {
+    const base = path.basename(String(originalname || "upload"));
+    const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+    return cleaned || "upload";
+}
+
+export function isAllowedUploadFile(file) {
+    if (!file || typeof file.mimetype !== "string") return false;
+    const ext = path.extname(String(file.originalname || "")).toLowerCase();
+    if (file.mimetype === "application/pdf") {
+        return ALLOWED_PDF_EXTENSIONS.has(ext);
+    }
+    if (file.mimetype.startsWith("image/")) {
+        return ALLOWED_IMAGE_EXTENSIONS.has(ext);
+    }
+    return false;
+}
+
 const storage = multer.diskStorage({
     destination(req, file, cb) {
         cb(null, uploadDir);
     },
     filename(req, file, cb) {
-        cb(null, `${Date.now()}-${file.originalname}`);
+        const safeName = sanitizeUploadFilename(file.originalname);
+        cb(null, `${Date.now()}-${safeName}`);
     }
 });
 
 const fileFilter = (req, file, cb) => {
-    if (file.mimetype === "application/pdf" || file.mimetype.startsWith("image/")) {
+    if (isAllowedUploadFile(file)) {
         cb(null, true);
     } else {
-        cb(new Error("only pdf and images are allowed."));
+        cb(new Error("only pdf and supported images are allowed."));
     }
 };
 

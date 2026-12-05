@@ -1,17 +1,23 @@
 import mongoose from "mongoose";
+import { connectMongoWithRetry } from "../../../shared/utils/connectMongo.js";
 
 /**
  * ============================================================================
  * MONGODB CONNECTION HANDLER (Auth Service)
  * ============================================================================
  */
-const connectDb = async () => {
-    try {
-        await mongoose.connect(process.env.MONGODB_URI);
-        console.log("Auth Service MongoDB connected");
-    } catch (error) {
-        console.error(`Auth Service DB connection failed: ${error}`);
-    }
+const connectDb = async (overrides = {}) => {
+    return connectMongoWithRetry({
+        serviceName: "Auth",
+        mongooseInstance: mongoose,
+        uri: process.env.MONGODB_URI,
+        options: {
+            serverSelectionTimeoutMS: 5000,
+            socketTimeoutMS: 45000,
+            maxPoolSize: 10
+        },
+        ...overrides
+    });
 };
 
 export default connectDb;

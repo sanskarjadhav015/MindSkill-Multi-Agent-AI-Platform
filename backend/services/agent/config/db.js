@@ -1,17 +1,23 @@
 import mongoose from "mongoose";
+import { connectMongoWithRetry } from "../../../shared/utils/connectMongo.js";
 
 /**
  * ============================================================================
  * MONGODB CONNECTION HANDLER (Agent Service)
  * ============================================================================
  */
-const connectDb = async () => {
-    try {
-        await mongoose.connect(process.env.MONGODB_URI);
-        console.log("Agent Service MongoDB connected");
-    } catch (error) {
-        console.error(`Agent Service DB connection failed: ${error}`);
-    }
+const connectDb = async (overrides = {}) => {
+    return connectMongoWithRetry({
+        serviceName: "Agent",
+        mongooseInstance: mongoose,
+        uri: process.env.MONGODB_URI,
+        options: {
+            serverSelectionTimeoutMS: 5000,
+            socketTimeoutMS: 45000,
+            maxPoolSize: 10
+        },
+        ...overrides
+    });
 };
 
 export default connectDb;

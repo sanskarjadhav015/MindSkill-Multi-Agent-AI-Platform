@@ -38,10 +38,19 @@ const messageSchema = new mongoose.Schema({
     },
     content: String,
     images: [String],
-    artifacts: [artifactsSchema]
+    artifacts: [artifactsSchema],
+    clientMessageId: {
+        type: String
+    }
 }, {
     timestamps: true
 });
+
+messageSchema.index({ conversationId: 1, createdAt: 1 });
+messageSchema.index(
+    { conversationId: 1, clientMessageId: 1 },
+    { unique: true, partialFilterExpression: { clientMessageId: { $type: "string" } } }
+);
 
 const Message = mongoose.model("message", messageSchema);
 export default Message;
